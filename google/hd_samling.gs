@@ -87,10 +87,13 @@ function _hdIndexera(p, start) {
     return true;
   });
   alla.sort(function (a, b) { return a[1] - b[1] || a[2] - b[2]; });
+  // Gör plats först: skriptets egenskaper rymmer bara 500 kB. Går något fel härefter börjar indexeringen om.
+  p.setProperties({ hd_ixSida: '0', hd_ixDelar: '0' });
+  for (let i = 0; i < delar; i++) p.deleteProperty('hd_ix_' + i);
+  _hdRensaRh(p);
   for (let i = 0; i * 100 < alla.length; i++) {
     p.setProperty('hd_o_' + i, JSON.stringify(alla.slice(i * 100, i * 100 + 100)));
   }
-  for (let i = 0; i < delar; i++) p.deleteProperty('hd_ix_' + i);
   p.setProperties({ hd_fas: 'skriv', hd_antal: String(alla.length), hd_pos: '0' });
 }
 
@@ -141,7 +144,16 @@ function _hdSkriv(p, start) {
     p.setProperties(andring);
     pos = i;
   }
-  if (pos >= antal) p.setProperty('hd_fas', 'klar');
+  if (pos >= antal) {
+    p.setProperty('hd_fas', 'klar');
+    for (let i = 0; i * 100 < antal; i++) p.deleteProperty('hd_o_' + i);
+  }
+}
+
+/** Tar bort RH-byggets arbetslistor när det bygget är klart; de behövs inte längre. */
+function _hdRensaRh(p) {
+  if (p.getProperty('fas') !== 'klar') return;
+  p.getKeys().forEach(function (k) { if (/^(o|ix)_\d+$/.test(k)) p.deleteProperty(k); });
 }
 
 // --- Den dagliga påfyllningen ----------------------------------------------------
