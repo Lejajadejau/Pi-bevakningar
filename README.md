@@ -148,6 +148,14 @@ direkt från API:et en gång per dygn. Pi:n skickar alltså bara notisen.
 
 I Apps Script: `starta` sätter igång bygget (körs en gång), `status` visar hur långt det har kommit.
 
+### HD-samlingen
+
+I samma Apps Script-projekt ligger `google/hd_samling.gs`, som på samma sätt samlar alla
+NJA-referat (1981 och framåt) i Drive-mappen *Claude HD-samling*, ett eller flera dokument
+per år. `hdStarta` sätter igång bygget, `hdStatus` visar läget, och därefter kollar skriptet
+en gång per dygn efter nya referat. Avgöranden som ännu inte refererats i NJA finns bara som
+PDF i API:et och tas inte med där; de täcks av HD-bevakningen ovan.
+
 ## Helgtips
 
 `bevakningar/helgtips.py` skickar varje lördag cirka kl. 09 en notis med 6–8 helgtips

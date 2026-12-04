@@ -274,11 +274,13 @@ function _ren(s) {
 
 // --- Utlösare ------------------------------------------------------------------
 
-/** Tar bort skriptets utlösare och lägger upp en ny: bygget var 5:e minut eller påfyllningen dagligen. */
+/** Byter RH-samlingens utlösare (bygget var 5:e minut eller påfyllningen dagligen). Rör inte HD-samlingens. */
 function _bytUtlosare(funktion) {
-  const finns = ScriptApp.getProjectTriggers();
-  if (finns.length === 1 && finns[0].getHandlerFunction() === funktion) return;
-  finns.forEach(function (u) { ScriptApp.deleteTrigger(u); });
+  const egna = ScriptApp.getProjectTriggers().filter(function (u) {
+    return u.getHandlerFunction() === 'arbeta' || u.getHandlerFunction() === 'nya';
+  });
+  if (egna.length === 1 && egna[0].getHandlerFunction() === funktion) return;
+  egna.forEach(function (u) { ScriptApp.deleteTrigger(u); });
   const ny = ScriptApp.newTrigger(funktion).timeBased();
   if (funktion === 'arbeta') ny.everyMinutes(5).create();
   else ny.everyDays(1).atHour(6).create();
