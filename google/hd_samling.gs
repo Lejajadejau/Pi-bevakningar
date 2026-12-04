@@ -204,6 +204,7 @@ function _hdLaggTill(p, ar, f) {
   const kropp = dok.getBody();
   rader.forEach(function (x) { kropp.appendParagraph(x[1]).setHeading(x[0]); });
   dok.saveAndClose();
+  _regNytt(p, 'hd', 'NJA ' + r[1] + ' s. ' + r[2], f, r[3] ? 'NJA ' + r[1] + ':' + r[3] : '');
   info.tecken += tecken;
   const andring = {};
   andring['hd_dok_' + ar] = JSON.stringify(info);

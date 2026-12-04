@@ -195,6 +195,7 @@ function _laggTill(p, ar, fall) {
     nummer.push(block[i].nr);
   }
   dok.saveAndClose();
+  fall.slice(0, nummer.length).forEach(function (f) { _regNytt(p, 'rh', 'RH ' + ar + ':' + _indexrad(f)[2], f, ''); });
   const klara = JSON.parse(p.getProperty('klar_' + ar) || '[]').concat(nummer);
   const andring = {};
   andring['dok_' + ar] = JSON.stringify(info);
@@ -315,7 +316,7 @@ function kompletteraHd() {
 }
 
 /** Alla publiceringar från en domstol (bara id och referatnummer), kontrollerat mot totalantalet. */
-function _allaPoster(kod) {
+function _allaPoster(kod, medUppgifter) {
   const poster = {};
   let total = null;
   for (let varv = 0; varv < 6; varv++) {
@@ -326,7 +327,12 @@ function _allaPoster(kod) {
       const huvuden = svar.getHeaders();
       Object.keys(huvuden).forEach(function (h) { if (h.toLowerCase() === 'x-total-count') total = Number(huvuden[h]); });
       const lista = JSON.parse(svar.getContentText('UTF-8'));
-      lista.forEach(function (f) { poster[f.id] = { id: f.id, referatNummerLista: f.referatNummerLista }; });
+      lista.forEach(function (f) {
+        poster[f.id] = !medUppgifter ? { id: f.id, referatNummerLista: f.referatNummerLista } :
+          { id: f.id, referatNummerLista: f.referatNummerLista, domstol: f.domstol, avgorandedatum: f.avgorandedatum,
+            malNummerLista: f.malNummerLista, benamning: f.benamning, sammanfattning: f.sammanfattning,
+            lagrumLista: f.lagrumLista, nyckelordLista: f.nyckelordLista };
+      });
       if (lista.length < 100) break;
     }
     if (total !== null && Object.keys(poster).length >= total) break;
@@ -543,4 +549,186 @@ function _lnUtlosare(pa) {
   if (pa && egna.length === 1) return;
   egna.forEach(function (u) { ScriptApp.deleteTrigger(u); });
   if (pa) ScriptApp.newTrigger('lagenArbeta').timeBased().everyMinutes(5).create();
+}
+
+// --- Register: nummer, rubrik, lagrum och sökord för alla rättsfall --------------------
+
+const UH_MAPP_ID = '1Qbbab3zf7CfIx5KSLT7CgCMpg2cZbzMn'; // Universalhjälpen
+const REG_TITEL = { hd: 'Register NJA-referat', rh: 'Register RH', not: 'Register NJA notisfall' };
+const REG_INGRESS = 'Register över rättsfall: nummer, domstol, datum, målnummer, domstolens rubrik, lagrum och sökord. ' +
+  'Hela texterna finns i samlingarna Claude HD-samling och Claude RH-bevakning.';
+
+/**
+ * Bygger registret i mappen "Rättsfallsregister" i Universalhjälpen. Körs en gång per del.
+ * Därefter läggs nya rättsfall in i registret samtidigt som de läggs in i samlingarna.
+ * Körs en del om skapas nya dokument; de gamla får då tas bort för hand.
+ */
+function registerByggRh() {
+  const p = PropertiesService.getScriptProperties();
+  const poster = [];
+  const finns = {};
+  DOMSTOLAR.forEach(function (kod) {
+    _allaPoster(kod, true).forEach(function (f) {
+      const r = _indexrad(f);
+      if (!r || finns[r[1] + ':' + r[2]]) return;
+      finns[r[1] + ':' + r[2]] = true;
+      poster.push({ ar: r[1], nr: r[2], etikett: 'RH ' + r[1] + ':' + r[2], rader: _regRader(f, '') });
+    });
+  });
+  _regFranLagen(p, 'klar_', 'rh', finns, poster);
+  Logger.log('Register RH: ' + poster.length + ' rättsfall i ' + _regBygg(p, 'rh', poster) + ' dokument.');
+}
+
+function registerByggHd() {
+  const p = PropertiesService.getScriptProperties();
+  const poster = [];
+  const finns = {};
+  _allaPoster('HDO', true).forEach(function (f) {
+    const r = _hdIndexrad(f);
+    if (!r || finns[r[1] + ':' + r[2]]) return;
+    finns[r[1] + ':' + r[2]] = true;
+    poster.push({ ar: r[1], nr: r[2], etikett: 'NJA ' + r[1] + ' s. ' + r[2], rader: _regRader(f, r[3] ? 'NJA ' + r[1] + ':' + r[3] : '') });
+  });
+  _regFranLagen(p, 'hd_klar_', 'nja', finns, poster);
+  Logger.log('Register NJA-referat: ' + poster.length + ' rättsfall i ' + _regBygg(p, 'hd', poster) + ' dokument.');
+}
+
+/** Notisfallen läses ur notisdokumenten i HD-samlingen (de hämtades från lagen.nu). */
+function registerByggNotiser() {
+  const p = PropertiesService.getScriptProperties();
+  const H = DocumentApp.ParagraphHeading;
+  const poster = [];
+  const filer = DriveApp.getFolderById(HD_MAPP_ID).searchFiles('title contains "notisfall"');
+  while (filer.hasNext()) {
+    let post = null;
+    DocumentApp.openById(filer.next().getId()).getBody().getParagraphs().forEach(function (stycke) {
+      const text = stycke.getText();
+      const m = /^NJA (\d{4}) not (\d+)$/.exec(text);
+      if (stycke.getHeading() === H.HEADING1 && m) {
+        post = { ar: Number(m[1]), nr: Number(m[2]), etikett: text, rader: [], klar: false };
+        poster.push(post);
+      } else if (post && !post.klar && text) {
+        post.rader.push(text.replace(/^Källa: /, ''));
+        if (/^Källa: /.test(text)) post.klar = true;
+      }
+    });
+  }
+  Logger.log('Register NJA notisfall: ' + poster.length + ' notisfall i ' + _regBygg(p, 'not', poster) + ' dokument.');
+}
+
+/** Rättsfall som finns i samlingen men inte i API:et (hämtade från lagen.nu) läggs till i registret. */
+function _regFranLagen(p, klarPrefix, typ, finns, poster) {
+  p.getKeys().forEach(function (k) {
+    if (k.indexOf(klarPrefix) !== 0 || !/^\d{4}$/.test(k.slice(klarPrefix.length))) return;
+    const ar = Number(k.slice(klarPrefix.length));
+    JSON.parse(p.getProperty(k)).forEach(function (nr) {
+      if (finns[ar + ':' + nr]) return;
+      const e = [typ, ar, nr];
+      const svar = UrlFetchApp.fetch(_lnUrl(e), { muteHttpExceptions: true });
+      const rader = svar.getResponseCode() === 200 ? _lnRader(svar.getContentText('UTF-8'), _lnEtikett(e), _lnUrl(e)) : null;
+      if (!rader) return;
+      const kort = [];
+      for (let i = 1; i < rader.length; i++) {
+        kort.push(rader[i][1].replace(/^Källa: /, ''));
+        if (/^Källa: /.test(rader[i][1])) break;
+      }
+      finns[ar + ':' + nr] = true;
+      poster.push({ ar: ar, nr: nr, etikett: _lnEtikett(e), rader: kort });
+    });
+  });
+}
+
+/** Uppgifterna om ett rättsfall från API:et, som textrader. */
+function _regRader(f, extra) {
+  const meta = [(f.domstol && f.domstol.domstolNamn) || ''];
+  if (f.avgorandedatum) meta.push(f.avgorandedatum);
+  if ((f.malNummerLista || []).length) meta.push('mål ' + f.malNummerLista.join(', '));
+  if (extra) meta.push(extra);
+  const benamning = _ren(f.benamning || '');
+  if (benamning) meta.push(benamning);
+  const rader = [meta.filter(Boolean).join(' · ')];
+  if (f.sammanfattning) rader.push(_ren(f.sammanfattning));
+  const lagrum = (f.lagrumLista || []).map(function (l) { return l.referens; }).filter(Boolean);
+  if (lagrum.length) rader.push('Lagrum: ' + lagrum.join('; '));
+  if ((f.nyckelordLista || []).length) rader.push('Sökord: ' + f.nyckelordLista.join('; '));
+  rader.push(BAS + '/sok/publicering/' + f.id);
+  return rader;
+}
+
+/** Skriver registerdokumenten för en del. Returnerar antalet dokument. */
+function _regBygg(p, slag, poster) {
+  poster.sort(function (a, b) { return a.ar - b.ar || a.nr - b.nr; });
+  let html = [], tecken = 0, forsta = null, del = 0, info = null;
+  function skriv(sista, oppet) {
+    del++;
+    const namn = REG_TITEL[slag] + ' ' + forsta + '–' + (oppet ? '' : sista);
+    info = { id: _regSkapa(p, namn, html.join('\n')), del: del, tecken: tecken };
+    html = []; tecken = 0; forsta = null;
+  }
+  poster.forEach(function (x, i) {
+    let t = x.etikett.length + 2;
+    x.rader.forEach(function (r) { t += r.length + 1; });
+    if (html.length && tecken + t > MAX_TECKEN) skriv(poster[i - 1].ar, false);
+    if (forsta === null) forsta = x.ar;
+    html.push('<h3>' + _regEsc(x.etikett) + '</h3>' + x.rader.map(function (r) { return '<p>' + _regEsc(r) + '</p>'; }).join(''));
+    tecken += t;
+  });
+  if (html.length) skriv(poster[poster.length - 1].ar, true);
+  p.setProperty('reg_' + slag, JSON.stringify(info));
+  return del;
+}
+
+/** Lägger ett nytt rättsfall sist i registret. Gör ingenting om registret inte är byggt; fel stoppar inte samlingen. */
+function _regNytt(p, slag, etikett, f, extra) {
+  try {
+    let info = JSON.parse(p.getProperty('reg_' + slag) || 'null');
+    if (!info) return;
+    const rader = _regRader(f, extra);
+    let tecken = etikett.length + 2;
+    rader.forEach(function (r) { tecken += r.length + 1; });
+    if (info.tecken + tecken > MAX_TECKEN) {
+      const ar = /\d{4}/.exec(etikett)[0];
+      info = { id: _regSkapa(p, REG_TITEL[slag] + ' ' + ar + '–', ''), del: info.del + 1, tecken: 0 };
+    }
+    const dok = DocumentApp.openById(info.id);
+    const kropp = dok.getBody();
+    kropp.appendParagraph(etikett).setHeading(DocumentApp.ParagraphHeading.HEADING3);
+    rader.forEach(function (r) { kropp.appendParagraph(r).setHeading(DocumentApp.ParagraphHeading.NORMAL); });
+    dok.saveAndClose();
+    info.tecken += tecken;
+    p.setProperty('reg_' + slag, JSON.stringify(info));
+  } catch (e) {
+    p.setProperty('reg_senastFel', new Date().toISOString() + ' ' + etikett + ' ' + String(e).slice(0, 200));
+  }
+}
+
+function _regEsc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/** Skapar ett registerdokument i mappen Rättsfallsregister (som skapas vid behov). Returnerar dokumentets id. */
+function _regSkapa(p, namn, html) {
+  let mapp = p.getProperty('reg_mapp');
+  if (!mapp) {
+    mapp = DriveApp.getFolderById(UH_MAPP_ID).createFolder('Rättsfallsregister').getId();
+    p.setProperty('reg_mapp', mapp);
+  }
+  const grans = 'grans' + Utilities.getUuid().replace(/-/g, '');
+  const meta = { name: namn, mimeType: 'application/vnd.google-apps.document', parents: [mapp] };
+  const kropp = Utilities.newBlob(
+    '--' + grans + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + JSON.stringify(meta) +
+    '\r\n--' + grans + '\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n' +
+    '<html><head><meta charset="UTF-8"></head><body><p style="font-size:20pt">' + _regEsc(namn) + '</p><p>' + REG_INGRESS + '</p>' +
+    html + '</body></html>\r\n--' + grans + '--').getBytes();
+  const svar = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
+    method: 'post',
+    contentType: 'multipart/related; boundary=' + grans,
+    payload: kropp,
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+    muteHttpExceptions: true,
+  });
+  if (svar.getResponseCode() !== 200) {
+    throw new Error('Drive tog inte emot dokumentet ' + namn + ' (HTTP ' + svar.getResponseCode() + '): ' + svar.getContentText().slice(0, 200));
+  }
+  return JSON.parse(svar.getContentText()).id;
 }
