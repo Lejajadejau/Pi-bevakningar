@@ -33,7 +33,7 @@ API = BAS + "/api/v1/publiceringar"
 LANK = BAS + "/sok/publicering/{id}"
 MAPP = "https://drive.google.com/drive/folders/1eSCyXwLzf-HbV8sOyKX8cbNGWWmSDREB"
 
-DOMSTOLAR = ["HSV", "HGO", "HSB", "HVS", "HNN", "HON"]
+DOMSTOLAR = ["HSV", "HGO", "HSB", "HVS", "HNN", "HON", "HYOD"]  # HYOD = Svea hovrätts hyresrättsliga avgöranden
 PER_DOMSTOL = 30
 RH = re.compile(r"^RH\s+\d{4}:\d+")
 

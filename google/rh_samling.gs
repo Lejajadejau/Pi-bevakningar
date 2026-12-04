@@ -18,7 +18,7 @@
 
 const MAPP_ID = '1eSCyXwLzf-HbV8sOyKX8cbNGWWmSDREB';
 const BAS = 'https://rattspraxis.etjanst.domstol.se';
-const DOMSTOLAR = ['HSV', 'HGO', 'HSB', 'HVS', 'HNN', 'HON'];
+const DOMSTOLAR = ['HSV', 'HGO', 'HSB', 'HVS', 'HNN', 'HON', 'HYOD']; // HYOD = Svea hovrätts hyresrättsliga avgöranden
 const MAX_TECKEN = 850000;          // marginal till Googles gräns
 const TIDSGRANS_MS = 4 * 60 * 1000; // en körning får ta högst 6 minuter
 const SIDSTORLEK = 100;
@@ -359,4 +359,188 @@ function _koaSaknade(p, rader, prefix, klarPrefix) {
   andring[prefix + 'fas'] = 'skriv';
   p.setProperties(andring);
   return saknade.length;
+}
+
+// --- Lagen.nu: notisfall och referat som saknas i API:et -----------------------------
+
+const LN_LISTA_ID = '19RxCbP04yq-ExFBwsxhTX3EAd0v_EkXk'; // Word-listan "Rättsfall från HD och RH till och med år 2022"
+const LN_BAS = 'https://lagen.nu/dom/';
+
+/**
+ * Läser Word-listan och köar det som inte finns i samlingarna: HD:s notisfall (som API:et inte
+ * har alls) och enstaka referat som saknas där. Texterna hämtas sedan från lagen.nu av
+ * lagenArbeta. Notisfallen hamnar i egna dokument ("NJA 2022 notisfall") i HD-mappen.
+ * Kör den först när kompletteringen av RH och HD är klar.
+ */
+function lagenForbered() {
+  const p = PropertiesService.getScriptProperties();
+  const blob = DriveApp.getFileById(LN_LISTA_ID).getBlob().setContentType('application/zip');
+  let xml = '';
+  Utilities.unzip(blob).forEach(function (d) { if (d.getName() === 'word/document.xml') xml = d.getDataAsString('UTF-8'); });
+  const klara = {};
+  function finns(nyckel, nr) {
+    if (!klara[nyckel]) klara[nyckel] = JSON.parse(p.getProperty(nyckel) || '[]');
+    return klara[nyckel].indexOf(nr) >= 0;
+  }
+  const ko = [];
+  const sedda = {};
+  const udda = {};
+  xml.split(/<\/w:p>/).forEach(function (stycke) {
+    const s = stycke.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    let m, e = null;
+    if ((m = /^NJA (\d{4}) not\.? ?(\d+)$/.exec(s))) { if (!finns('ln_klar_not_' + m[1], Number(m[2]))) e = ['not', Number(m[1]), Number(m[2])]; }
+    else if ((m = /^NJA (\d{4}) s\.? ?(\d+)$/.exec(s))) { if (!finns('hd_klar_' + m[1], Number(m[2]))) e = ['nja', Number(m[1]), Number(m[2])]; }
+    else if ((m = /^RH (\d{4}):(\d+)$/.exec(s))) { if (!finns('klar_' + m[1], Number(m[2]))) e = ['rh', Number(m[1]), Number(m[2])]; }
+    else if (/^NJA \d{4} not/.test(s) && s.length < 40) udda[s] = 1;
+    if (e && !sedda[e.join()]) { sedda[e.join()] = true; ko.push(e); }
+  });
+  ko.sort(function (a, b) { return a[0].localeCompare(b[0]) || a[1] - b[1] || a[2] - b[2]; });
+  for (let i = 0; i * 150 < ko.length; i++) p.setProperty('ln_o_' + i, JSON.stringify(ko.slice(i * 150, i * 150 + 150)));
+  p.setProperties({ ln_antal: String(ko.length), ln_pos: '0', ln_fas: ko.length ? 'skriv' : 'klar' });
+  p.deleteProperty('ln_fel');
+  if (ko.length) _lnUtlosare(true);
+  const antal = { not: 0, nja: 0, rh: 0 };
+  ko.forEach(function (e) { antal[e[0]]++; });
+  Logger.log('Köat från lagen.nu: ' + antal.not + ' notisfall, ' + antal.nja + ' NJA-referat, ' + antal.rh + ' RH. Notisfall i annat format: ' +
+    Object.keys(udda).length + ' ' + Object.keys(udda).slice(0, 15).join(' | '));
+}
+
+function lagenStatus() {
+  const p = PropertiesService.getScriptProperties();
+  const text = 'Lagen.nu: ' + (p.getProperty('ln_fas') || 'inte startat') + ' – ' + (p.getProperty('ln_pos') || 0) + ' av ' +
+    (p.getProperty('ln_antal') || 0) + '. Kunde inte hämtas: ' + (p.getProperty('ln_fel') || 'inga');
+  Logger.log(text);
+  return text;
+}
+
+/** Hämtar de köade fallen från lagen.nu och skriver in dem. Körs var femte minut tills kön är tom. */
+function lagenArbeta() {
+  const las = LockService.getScriptLock();
+  if (!las.tryLock(1000)) return;
+  const p = PropertiesService.getScriptProperties();
+  try {
+    if (p.getProperty('ln_fas') !== 'skriv') { _lnUtlosare(false); return; }
+    const start = Date.now();
+    const antal = Number(p.getProperty('ln_antal'));
+    let pos = Number(p.getProperty('ln_pos') || 0);
+    const fel = [];
+    let oppen = null;
+    function stang() {
+      if (!oppen) return;
+      oppen.dok.saveAndClose();
+      const a = { ln_pos: String(oppen.efter) };
+      a[oppen.mal.dok] = JSON.stringify(oppen.info);
+      a[oppen.mal.klar] = JSON.stringify(JSON.parse(p.getProperty(oppen.mal.klar) || '[]').concat(oppen.nr));
+      p.setProperties(a);
+      oppen = null;
+    }
+    while (pos < antal && Date.now() - start < 200000) {
+      const del = JSON.parse(p.getProperty('ln_o_' + Math.floor(pos / 150)));
+      const omgang = del.slice(pos % 150, pos % 150 + 4);
+      const svar = UrlFetchApp.fetchAll(omgang.map(function (e) { return { url: _lnUrl(e), muteHttpExceptions: true }; }));
+      for (let k = 0; k < omgang.length; k++) {
+        const e = omgang[k];
+        const kod = svar[k].getResponseCode();
+        const rader = kod === 200 ? _lnRader(svar[k].getContentText('UTF-8'), _lnEtikett(e), _lnUrl(e)) : null;
+        pos++;
+        if (!rader) {
+          fel.push(_lnEtikett(e) + ' (' + kod + ')');
+          if (oppen) oppen.efter = pos;
+          continue;
+        }
+        let tecken = 0;
+        rader.forEach(function (r) { tecken += r[1].length + 1; });
+        const mal = _lnMal(e);
+        if (oppen && (oppen.mal.dok !== mal.dok || oppen.info.tecken + tecken > MAX_TECKEN)) stang();
+        if (!oppen) {
+          let info = JSON.parse(p.getProperty(mal.dok) || 'null');
+          if (!info || (info.tecken > 0 && info.tecken + tecken > MAX_TECKEN)) info = _lnNyttDokument(mal, info ? info.del + 1 : 1);
+          const dok = DocumentApp.openById(info.id);
+          oppen = { mal: mal, info: info, dok: dok, kropp: dok.getBody(), nr: [], efter: pos };
+        }
+        rader.forEach(function (r) { oppen.kropp.appendParagraph(r[1]).setHeading(r[0]); });
+        oppen.info.tecken += tecken;
+        oppen.nr.push(e[2]);
+        oppen.efter = pos;
+      }
+      Utilities.sleep(400); // snällt mot lagen.nu
+    }
+    stang();
+    p.setProperty('ln_pos', String(pos));
+    if (fel.length) p.setProperty('ln_fel', ((p.getProperty('ln_fel') || '') + ' ' + fel.join('; ')).trim().slice(0, 8000));
+    if (pos >= antal) { p.setProperty('ln_fas', 'klar'); _lnUtlosare(false); }
+  } finally {
+    las.releaseLock();
+  }
+}
+
+function _lnEtikett(e) {
+  if (e[0] === 'not') return 'NJA ' + e[1] + ' not ' + e[2];
+  if (e[0] === 'nja') return 'NJA ' + e[1] + ' s. ' + e[2];
+  return 'RH ' + e[1] + ':' + e[2];
+}
+
+function _lnUrl(e) {
+  if (e[0] === 'not') return LN_BAS + 'nja/' + e[1] + '_not_' + e[2];
+  if (e[0] === 'nja') return LN_BAS + 'nja/' + e[1] + 's' + e[2];
+  return LN_BAS + 'rh/' + e[1] + ':' + e[2];
+}
+
+/** Vilket dokument ett fall hör till och var det bokförs. */
+function _lnMal(e) {
+  if (e[0] === 'not') return { dok: 'ln_dok_not_' + e[1], klar: 'ln_klar_not_' + e[1], namn: 'NJA ' + e[1] + ' notisfall', mapp: HD_MAPP_ID,
+    ingress: 'Högsta domstolens notisfall i NJA ' + e[1] + '. Texterna är hämtade från lagen.nu, eftersom domstolarnas öppna data saknar notisfallen.' };
+  if (e[0] === 'nja') return { dok: 'hd_dok_' + e[1], klar: 'hd_klar_' + e[1], namn: 'NJA ' + e[1], mapp: HD_MAPP_ID,
+    ingress: 'Högsta domstolens avgöranden refererade i NJA ' + e[1] + '. Den här delen är hämtad från lagen.nu.' };
+  return { dok: 'dok_' + e[1], klar: 'klar_' + e[1], namn: 'RH ' + e[1], mapp: MAPP_ID,
+    ingress: 'Rättsfall från hovrätterna ' + e[1] + '. Den här delen är hämtad från lagen.nu.' };
+}
+
+function _lnNyttDokument(mal, del) {
+  const namn = mal.namn + (del > 1 ? ' (del ' + del + ')' : '');
+  const dok = DocumentApp.create(namn);
+  const kropp = dok.getBody();
+  kropp.getParagraphs()[0].setText(namn);
+  kropp.getParagraphs()[0].setHeading(DocumentApp.ParagraphHeading.TITLE);
+  kropp.appendParagraph(mal.ingress).setHeading(DocumentApp.ParagraphHeading.NORMAL);
+  dok.saveAndClose();
+  DriveApp.getFileById(dok.getId()).moveTo(DriveApp.getFolderById(mal.mapp));
+  return { id: dok.getId(), del: del, tecken: 0 };
+}
+
+/** Gör om en rättsfallssida från lagen.nu till rader. Returnerar null om sidan inte är rätt fall. */
+function _lnRader(html, etikett, url) {
+  const H = DocumentApp.ParagraphHeading;
+  const i = html.indexOf('<main');
+  const j = html.indexOf('</main>');
+  if (i < 0 || j < i) return null;
+  const main = html.slice(i, j).replace(/<(aside|script|style|svg|nav|button)\b[\s\S]*?<\/\1>/gi, '');
+  const rubrik = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(main);
+  if (!rubrik || _ren(rubrik[1]).replace(/\./g, '') !== etikett.replace(/\./g, '')) return null;
+  const rader = [[H.HEADING1, etikett]];
+  const meta = [];
+  const dl = /<dl class="meta">([\s\S]*?)<\/dl>/i.exec(main);
+  if (dl) {
+    const par = /<dt>([\s\S]*?)<\/dt>\s*<dd>([\s\S]*?)<\/dd>/gi;
+    let m;
+    while ((m = par.exec(dl[1]))) if (_ren(m[1]) !== 'Källa') meta.push(_ren(m[1]) + ' ' + _ren(m[2]));
+  }
+  if (meta.length) rader.push([H.NORMAL, meta.join(' · ')]);
+  const sam = /<p class="sammanfattning">([\s\S]*?)<\/p>/i.exec(main);
+  if (sam && _ren(sam[1])) rader.push([H.NORMAL, 'Rubrik: ' + _ren(sam[1])]);
+  const sokord = /<p class="sokord">([\s\S]*?)<\/p>/i.exec(main);
+  if (sokord) rader.push([H.NORMAL, _ren(sokord[1].replace(/<\/span>/i, ': ').replace(/<\/a>/gi, '; ')).replace(/[;·\s]+$/, '').replace(/; · /g, '; ')]);
+  rader.push([H.NORMAL, 'Källa: ' + url]);
+  const slut = main.indexOf('</header>');
+  const text = (slut < 0 ? main : main.slice(slut + 9)).replace(/<p class="sokord">[\s\S]*?<\/p>/i, '');
+  _textrader(text).forEach(function (r) { rader.push(r); });
+  return rader;
+}
+
+/** Lägger upp eller tar bort utlösaren för lagenArbeta. Rör inte de andra. */
+function _lnUtlosare(pa) {
+  const egna = ScriptApp.getProjectTriggers().filter(function (u) { return u.getHandlerFunction() === 'lagenArbeta'; });
+  if (pa && egna.length === 1) return;
+  egna.forEach(function (u) { ScriptApp.deleteTrigger(u); });
+  if (pa) ScriptApp.newTrigger('lagenArbeta').timeBased().everyMinutes(5).create();
 }
