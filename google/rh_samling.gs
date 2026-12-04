@@ -1,0 +1,285 @@
+/**
+ * RH-samlingen – alla refererade hovrättsavgöranden (RH) i Google-dokument.
+ *
+ * Skriptet hämtar referaten från domstolarnas öppna API (Sök rättspraxis) och
+ * skriver in dem i mappen "Claude RH-bevakning": ett dokument per år ("RH 1995"),
+ * uppdelat i flera ("RH 1995 (del 2)") när ett dokument närmar sig Googles gräns
+ * på cirka 1 020 000 tecken. För varje RH skrivs nummer, hovrätt, datum,
+ * målnummer, domstolens rubrik, lagrum, sökord och hela referatet.
+ *
+ * Det är ett fristående skript (script.google.com), inte knutet till något dokument,
+ * och det behöver varken nyckel eller webbapp.
+ *
+ * Kom igång: kör funktionen starta en gång och godkänn behörigheten. Sedan går
+ * bygget av sig självt i omgångar var femte minut tills allt är inskrivet.
+ * Därefter kollar skriptet en gång per dygn efter nya RH och lägger in dem
+ * sist i årets dokument. Funktionen status visar hur långt bygget har kommit.
+ */
+
+const MAPP_ID = '1eSCyXwLzf-HbV8sOyKX8cbNGWWmSDREB';
+const BAS = 'https://rattspraxis.etjanst.domstol.se';
+const DOMSTOLAR = ['HSV', 'HGO', 'HSB', 'HVS', 'HNN', 'HON'];
+const MAX_TECKEN = 850000;          // marginal till Googles gräns
+const TIDSGRANS_MS = 4 * 60 * 1000; // en körning får ta högst 6 minuter
+const SIDSTORLEK = 100;
+const PER_OMGANG = 20;
+
+// --- Det du kör själv -----------------------------------------------------------
+
+function starta() {
+  const p = PropertiesService.getScriptProperties();
+  if (!p.getProperty('fas')) p.setProperty('fas', 'index');
+  _bytUtlosare('arbeta');
+  arbeta();
+}
+
+function status() {
+  const p = PropertiesService.getScriptProperties();
+  const fas = p.getProperty('fas') || 'inte startat';
+  let text = 'Fas: ' + fas;
+  if (fas === 'index') text += ' (hovrätt ' + (Number(p.getProperty('ixDomstol') || 0) + 1) + ' av ' + DOMSTOLAR.length + ')';
+  if (p.getProperty('antal')) text += ' – ' + (p.getProperty('pos') || 0) + ' av ' + p.getProperty('antal') + ' RH inskrivna';
+  if (p.getProperty('senastFel')) text += '\nSenaste fel: ' + p.getProperty('senastFel');
+  Logger.log(text);
+  return text;
+}
+
+// --- Bygget (körs var femte minut tills det är klart) -----------------------------
+
+function arbeta() {
+  const las = LockService.getScriptLock();
+  if (!las.tryLock(1000)) return; // förra omgången håller på
+  const p = PropertiesService.getScriptProperties();
+  try {
+    const start = Date.now();
+    if (p.getProperty('fas') === 'index') _indexera(p, start);
+    if (p.getProperty('fas') === 'skriv') _skriv(p, start);
+    if (p.getProperty('fas') === 'klar') _bytUtlosare('nya');
+    p.deleteProperty('senastFel');
+  } catch (e) {
+    p.setProperty('senastFel', new Date().toISOString() + ' ' + String(e).slice(0, 300));
+    throw e;
+  } finally {
+    las.releaseLock();
+  }
+}
+
+/** Går igenom alla sidor hos varje hovrätt och noterar id, år och nummer för varje RH. */
+function _indexera(p, start) {
+  let d = Number(p.getProperty('ixDomstol') || 0);
+  let sida = Number(p.getProperty('ixSida') || 0);
+  let delar = Number(p.getProperty('ixDelar') || 0);
+  while (d < DOMSTOLAR.length) {
+    if (Date.now() - start > TIDSGRANS_MS) return;
+    const lista = _hamtaSida(DOMSTOLAR[d], sida, true);
+    const rader = lista.map(_indexrad).filter(Boolean);
+    if (rader.length) {
+      p.setProperty('ix_' + delar, JSON.stringify(rader));
+      delar++;
+    }
+    if (lista.length < SIDSTORLEK) { d++; sida = 0; } else { sida++; }
+    p.setProperties({ ixDomstol: String(d), ixSida: String(sida), ixDelar: String(delar) });
+  }
+
+  let alla = [];
+  for (let i = 0; i < delar; i++) alla = alla.concat(JSON.parse(p.getProperty('ix_' + i)));
+  const sedda = {};
+  alla = alla.filter(function (r) {
+    const k = r[1] + ':' + r[2];
+    if (sedda[k]) return false;
+    sedda[k] = true;
+    return true;
+  });
+  alla.sort(function (a, b) { return a[1] - b[1] || a[2] - b[2]; });
+  for (let i = 0; i * 100 < alla.length; i++) {
+    p.setProperty('o_' + i, JSON.stringify(alla.slice(i * 100, i * 100 + 100)));
+  }
+  for (let i = 0; i < delar; i++) p.deleteProperty('ix_' + i);
+  p.setProperties({ fas: 'skriv', antal: String(alla.length), pos: '0' });
+}
+
+/** Skriver in referaten i nummerordning, år för år. */
+function _skriv(p, start) {
+  const antal = Number(p.getProperty('antal'));
+  let pos = Number(p.getProperty('pos') || 0);
+  while (pos < antal && Date.now() - start < TIDSGRANS_MS) {
+    const del = JSON.parse(p.getProperty('o_' + Math.floor(pos / 100)));
+    const kvar = del.slice(pos % 100, pos % 100 + PER_OMGANG);
+    const ar = kvar[0][1];
+    const omgang = [];
+    for (let i = 0; i < kvar.length && kvar[i][1] === ar; i++) omgang.push(kvar[i]);
+    const svar = UrlFetchApp.fetchAll(omgang.map(function (r) {
+      return { url: BAS + '/api/v1/publiceringar/' + r[0], muteHttpExceptions: true };
+    }));
+    const fall = svar.map(function (s, i) {
+      if (s.getResponseCode() !== 200) {
+        throw new Error('Kunde inte hämta RH ' + omgang[i][1] + ':' + omgang[i][2] + ' (HTTP ' + s.getResponseCode() + ')');
+      }
+      return JSON.parse(s.getContentText('UTF-8'));
+    });
+    pos += _laggTill(p, ar, fall);
+    p.setProperty('pos', String(pos));
+  }
+  if (pos >= antal) p.setProperty('fas', 'klar');
+}
+
+// --- Den dagliga påfyllningen ----------------------------------------------------
+
+function nya() {
+  const las = LockService.getScriptLock();
+  if (!las.tryLock(1000)) return;
+  const p = PropertiesService.getScriptProperties();
+  try {
+    const perAr = {};
+    DOMSTOLAR.forEach(function (kod) {
+      _hamtaSida(kod, 0, false).forEach(function (f) {
+        const r = _indexrad(f);
+        if (!r) return;
+        const klara = JSON.parse(p.getProperty('klar_' + r[1]) || '[]');
+        if (klara.indexOf(r[2]) >= 0) return;
+        (perAr[r[1]] = perAr[r[1]] || []).push(f);
+      });
+    });
+    Object.keys(perAr).sort().forEach(function (ar) {
+      let lista = perAr[ar].sort(function (a, b) { return _indexrad(a)[2] - _indexrad(b)[2]; });
+      while (lista.length) lista = lista.slice(_laggTill(p, Number(ar), lista));
+    });
+    p.deleteProperty('senastFel');
+  } catch (e) {
+    p.setProperty('senastFel', new Date().toISOString() + ' ' + String(e).slice(0, 300));
+    throw e;
+  } finally {
+    las.releaseLock();
+  }
+}
+
+// --- Hämtning ------------------------------------------------------------------
+
+function _hamtaSida(kod, sida, aldstForst) {
+  const url = BAS + '/api/v1/publiceringar?domstolkod=' + kod + '&pagesize=' + SIDSTORLEK +
+    '&page=' + sida + '&sortorder=publiceringstid&asc=' + (aldstForst ? 'true' : 'false');
+  const svar = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  if (svar.getResponseCode() !== 200) {
+    throw new Error('Domstolarnas API svarade HTTP ' + svar.getResponseCode() + ' för ' + kod + ', sida ' + sida);
+  }
+  const data = JSON.parse(svar.getContentText('UTF-8'));
+  return Array.isArray(data) ? data : (data.publiceringLista || data.content || []);
+}
+
+/** [id, år, nummer] för ett RH-referat, annars null. */
+function _indexrad(f) {
+  const lista = f.referatNummerLista || [];
+  for (let i = 0; i < lista.length; i++) {
+    const m = /^RH\s+(\d{4}):(\d+)/.exec(lista[i]);
+    if (m) return [f.id, Number(m[1]), Number(m[2])];
+  }
+  return null;
+}
+
+// --- Skrivning i dokumenten ------------------------------------------------------
+
+/** Skriver så många av fallen som ryms i årets aktuella dokument. Returnerar antalet. */
+function _laggTill(p, ar, fall) {
+  const block = fall.map(_block);
+  let info = JSON.parse(p.getProperty('dok_' + ar) || 'null');
+  if (!info || (info.tecken > 0 && info.tecken + block[0].tecken > MAX_TECKEN)) {
+    info = _nyttDokument(ar, info ? info.del + 1 : 1);
+  }
+  const dok = DocumentApp.openById(info.id);
+  const kropp = dok.getBody();
+  const nummer = [];
+  for (let i = 0; i < block.length; i++) {
+    if (i > 0 && info.tecken + block[i].tecken > MAX_TECKEN) break;
+    block[i].rader.forEach(function (r) { kropp.appendParagraph(r[1]).setHeading(r[0]); });
+    info.tecken += block[i].tecken;
+    nummer.push(block[i].nr);
+  }
+  dok.saveAndClose();
+  const klara = JSON.parse(p.getProperty('klar_' + ar) || '[]').concat(nummer);
+  const andring = {};
+  andring['dok_' + ar] = JSON.stringify(info);
+  andring['klar_' + ar] = JSON.stringify(klara);
+  p.setProperties(andring);
+  return nummer.length;
+}
+
+function _nyttDokument(ar, del) {
+  const namn = 'RH ' + ar + (del > 1 ? ' (del ' + del + ')' : '');
+  const dok = DocumentApp.create(namn);
+  const kropp = dok.getBody();
+  kropp.getParagraphs()[0].setText(namn);
+  kropp.getParagraphs()[0].setHeading(DocumentApp.ParagraphHeading.TITLE);
+  kropp.appendParagraph('Rättsfall från hovrätterna ' + ar + ', i nummerordning. Hämtat från domstolarnas ' +
+    'öppna data (Sök rättspraxis). Rubrik och referat är domstolarnas egen text.')
+    .setHeading(DocumentApp.ParagraphHeading.NORMAL);
+  dok.saveAndClose();
+  DriveApp.getFileById(dok.getId()).moveTo(DriveApp.getFolderById(MAPP_ID));
+  return { id: dok.getId(), del: del, tecken: 0 };
+}
+
+/** Ett RH som rader [rubriknivå, text] plus antal tecken. */
+function _block(f) {
+  const H = DocumentApp.ParagraphHeading;
+  const rad = _indexrad(f);
+  const rader = [[H.HEADING1, 'RH ' + rad[1] + ':' + rad[2]]];
+  const meta = [(f.domstol && f.domstol.domstolNamn) || 'Hovrätt'];
+  if (f.avgorandedatum) meta.push('avgörandedatum ' + f.avgorandedatum);
+  if ((f.malNummerLista || []).length) meta.push('mål ' + f.malNummerLista.join(', '));
+  rader.push([H.NORMAL, meta.join(' · ')]);
+  if (f.sammanfattning) rader.push([H.NORMAL, 'Rubrik: ' + _ren(f.sammanfattning)]);
+  const lagrum = (f.lagrumLista || []).map(function (l) { return l.referens; }).filter(Boolean);
+  if (lagrum.length) rader.push([H.NORMAL, 'Lagrum: ' + lagrum.join('; ')]);
+  if ((f.nyckelordLista || []).length) rader.push([H.NORMAL, 'Sökord: ' + f.nyckelordLista.join('; ')]);
+  if ((f.forarbeteLista || []).length) rader.push([H.NORMAL, 'Förarbeten: ' + f.forarbeteLista.join('; ')]);
+  const litteratur = (f.litteraturLista || []).map(function (l) {
+    return [l.forfattare, l.titel].filter(Boolean).join(', ');
+  }).filter(Boolean);
+  if (litteratur.length) rader.push([H.NORMAL, 'Litteratur: ' + litteratur.join('; ')]);
+  rader.push([H.NORMAL, 'Källa: ' + BAS + '/sok/publicering/' + f.id]);
+  _textrader(f.innehall || '').forEach(function (r) { rader.push(r); });
+  let tecken = 0;
+  rader.forEach(function (r) { tecken += r[1].length + 1; });
+  return { nr: rad[2], rader: rader, tecken: tecken };
+}
+
+/** Gör om referatets HTML till rader. Rubriker i referatet hamnar en nivå under RH-numret. */
+function _textrader(html) {
+  const H = DocumentApp.ParagraphHeading;
+  const niva = { 1: H.HEADING2, 2: H.HEADING3, 3: H.HEADING4, 4: H.HEADING5, 5: H.HEADING6, 6: H.HEADING6 };
+  const text = html
+    .replace(/\r/g, '')
+    .replace(/<h([1-6])\b[^>]*>/gi, '\n\u0001$1')
+    .replace(/<\/h[1-6]>|<\/?p\b[^>]*>|<br\s*\/?>|<\/?(div|li|tr|table|ul|ol|blockquote)\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  const rader = [];
+  text.split('\n').forEach(function (rad) {
+    let h = H.NORMAL;
+    if (rad.charAt(0) === '\u0001') { h = niva[rad.charAt(1)] || H.NORMAL; rad = rad.slice(2); }
+    rad = _ren(rad);
+    if (rad) rader.push([h, rad]);
+  });
+  return rader;
+}
+
+function _ren(s) {
+  return String(s)
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&#(\d+);/g, function (m, n) { return String.fromCharCode(Number(n)); })
+    .replace(/&amp;/g, '&')
+    .replace(/[\u0000-\u0008\u000b-\u001f]/g, '')
+    .replace(/[ \t ]+/g, ' ')
+    .trim();
+}
+
+// --- Utlösare ------------------------------------------------------------------
+
+/** Tar bort skriptets utlösare och lägger upp en ny: bygget var 5:e minut eller påfyllningen dagligen. */
+function _bytUtlosare(funktion) {
+  const finns = ScriptApp.getProjectTriggers();
+  if (finns.length === 1 && finns[0].getHandlerFunction() === funktion) return;
+  finns.forEach(function (u) { ScriptApp.deleteTrigger(u); });
+  const ny = ScriptApp.newTrigger(funktion).timeBased();
+  if (funktion === 'arbeta') ny.everyMinutes(5).create();
+  else ny.everyDays(1).atHour(6).create();
+}

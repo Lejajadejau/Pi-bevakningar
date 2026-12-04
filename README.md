@@ -130,6 +130,24 @@ Pi:n räknar tecknen och skickar en notis vid 80 % och 95 %. Överenskommet: vid
 dokument i samma Drive-mapp (t.ex. "Claude HD-bevakning 2") när det gamla är fullt,
 och Pi:n skickar en notis om att det nya ska läggas till som källa i NotebookLM.
 
+## RH-bevakningen och RH-samlingen
+
+`bevakningar/rh_avgoranden.py` kollar en gång per dygn domstolarnas öppna API efter
+nya refererade hovrättsavgöranden (RH) från de sex hovrätterna. Notisen innehåller
+RH-numret, hovrätten och domstolens egen rubrik. Ingen AI-sammanfattning görs och
+inga inställningar behövs i `config.local.json`.
+
+Samlingen med alla RH (1993 och framåt, hela referaten) ligger i Drive-mappen
+*Claude RH-bevakning*, ett Google-dokument per år. Den byggs och fylls på av ett
+fristående Apps Script i Google-kontot (`google/rh_samling.gs`), som hämtar texten
+direkt från API:et en gång per dygn. Pi:n skickar alltså bara notisen.
+
+| Vad | Kommando |
+|---|---|
+| Visa de fem senaste RH-referaten | `./venv/bin/python bevakningar/rh_avgoranden.py --senaste` |
+
+I Apps Script: `starta` sätter igång bygget (körs en gång), `status` visar hur långt det har kommit.
+
 ## Helgtips
 
 `bevakningar/helgtips.py` skickar varje lördag cirka kl. 09 en notis med 6–8 helgtips
