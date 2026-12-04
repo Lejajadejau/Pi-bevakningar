@@ -285,3 +285,78 @@ function _bytUtlosare(funktion) {
   if (funktion === 'arbeta') ny.everyMinutes(5).create();
   else ny.everyDays(1).atHour(6).create();
 }
+
+// --- Komplettering ---------------------------------------------------------------
+
+/**
+ * Kontrollerar samlingarna mot API:et och köar det som saknas, så att bygget skriver in det.
+ * API:ets sidbläddring kan hoppa över poster när många har samma publiceringstid. Därför
+ * hämtas listan här i båda riktningarna tills antalet stämmer med API:ets eget totalantal.
+ * Saknade RH läggs sist i årets dokument; saknade NJA-referat hamnar i en ny del för året.
+ */
+function kompletteraRh() {
+  const p = PropertiesService.getScriptProperties();
+  const rader = [];
+  DOMSTOLAR.forEach(function (kod) {
+    _allaPoster(kod).forEach(function (f) { const r = _indexrad(f); if (r) rader.push(r); });
+  });
+  const saknade = _koaSaknade(p, rader, '', 'klar_');
+  if (saknade) _bytUtlosare('arbeta');
+  Logger.log('RH: ' + rader.length + ' referat i API:et, ' + saknade + ' saknades i samlingen.');
+}
+
+function kompletteraHd() {
+  const p = PropertiesService.getScriptProperties();
+  const rader = [];
+  _allaPoster('HDO').forEach(function (f) { const r = _hdIndexrad(f); if (r) rader.push(r); });
+  const saknade = _koaSaknade(p, rader, 'hd_', 'hd_klar_');
+  if (saknade) _hdUtlosare('hdArbeta');
+  Logger.log('HD: ' + rader.length + ' referat i API:et, ' + saknade + ' saknades i samlingen.');
+}
+
+/** Alla publiceringar från en domstol (bara id och referatnummer), kontrollerat mot totalantalet. */
+function _allaPoster(kod) {
+  const poster = {};
+  let total = null;
+  for (let varv = 0; varv < 6; varv++) {
+    for (let sida = 0; sida < 300; sida++) {
+      const svar = UrlFetchApp.fetch(BAS + '/api/v1/publiceringar?domstolkod=' + kod + '&pagesize=100&page=' + sida +
+        '&sortorder=publiceringstid&asc=' + (varv % 2 === 0 ? 'true' : 'false'), { muteHttpExceptions: true });
+      if (svar.getResponseCode() !== 200) throw new Error('API:et svarade HTTP ' + svar.getResponseCode() + ' för ' + kod);
+      const huvuden = svar.getHeaders();
+      Object.keys(huvuden).forEach(function (h) { if (h.toLowerCase() === 'x-total-count') total = Number(huvuden[h]); });
+      const lista = JSON.parse(svar.getContentText('UTF-8'));
+      lista.forEach(function (f) { poster[f.id] = { id: f.id, referatNummerLista: f.referatNummerLista }; });
+      if (lista.length < 100) break;
+    }
+    if (total !== null && Object.keys(poster).length >= total) break;
+  }
+  const antal = Object.keys(poster).length;
+  if (total === null) throw new Error('API:et angav inget totalantal för ' + kod);
+  if (antal < total) throw new Error('Fick bara ' + antal + ' av ' + total + ' poster för ' + kod);
+  return Object.keys(poster).map(function (k) { return poster[k]; });
+}
+
+/** Lägger de rader som inte finns i klar-listorna som ny arbetslista. Returnerar antalet. */
+function _koaSaknade(p, rader, prefix, klarPrefix) {
+  const klara = {};
+  const sedda = {};
+  const saknade = rader.filter(function (r) {
+    const k = r[1] + ':' + r[2];
+    if (sedda[k]) return false;
+    sedda[k] = true;
+    if (!klara[r[1]]) klara[r[1]] = JSON.parse(p.getProperty(klarPrefix + r[1]) || '[]');
+    return klara[r[1]].indexOf(r[2]) < 0;
+  });
+  if (!saknade.length) return 0;
+  saknade.sort(function (a, b) { return a[1] - b[1] || a[2] - b[2]; });
+  for (let i = 0; i * 100 < saknade.length; i++) {
+    p.setProperty(prefix + 'o_' + i, JSON.stringify(saknade.slice(i * 100, i * 100 + 100)));
+  }
+  const andring = {};
+  andring[prefix + 'antal'] = String(saknade.length);
+  andring[prefix + 'pos'] = '0';
+  andring[prefix + 'fas'] = 'skriv';
+  p.setProperties(andring);
+  return saknade.length;
+}
