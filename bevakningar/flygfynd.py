@@ -11,8 +11,11 @@ Så här går det till (SerpApi, som hämtar Google Flights):
    vuxna med tidsfönster (lördag 05–12 ut, söndag 14.30–21 hem), plus en
    sökning på hemresan. Först då blir det ett fynd.
 
-Gratisnivån hos SerpApi är 250 sökningar i månaden och delas med Fitouflyg.
-Bevakningen sprider helgerna över tre dygn och stannar om kontot börjar ta slut.
+Gratisnivån hos SerpApi är 250 sökningar i månaden och används bara av Flygfynd.
+Bevakningen räknar ut en dagsbudget (sökningar kvar ÷ dagar till förnyelsen), så att
+kvoten räcker hela månaden och ändå används fullt ut. Nära helger (inom fem veckor)
+söks oftare än helger längre fram, eftersom priserna rör sig mest där. Tar kvoten
+ändå slut kommer en notis om det, en gång per månad.
 
 Ruth och Klas räknas som vuxna (barnpris gäller oftast bara under 12 år).
 
@@ -20,6 +23,7 @@ Inställningar i config.local.json:
   "serpapi_nyckel": "din nyckel från serpapi.com"          (krävs)
   "flygfynd_grans_kr": 4000                                 (valfritt)
   "flygfynd_direkt": true                                   (valfritt, bara direktflyg)
+  "serpapi_fornyelsedag": 30                                (valfritt, dag då kvoten förnyas)
 
 Fristående test (söker nästa helg, skriver ut, ingen notis):
   ./venv/bin/python bevakningar/flygfynd.py --testa
@@ -47,10 +51,15 @@ STANDARD_GRANS_KR = 4000
 UT_TIDER = (5, 12)              # lördag, avgång mellan 05 och 12
 HEM_TIDER = (14, 21)            # söndag, avgång mellan 14.30 och 21
 HEM_TIDIGAST = "14:30"          # tidigaste avgång hem (finare än hela timmar)
-ANTAL_HELGER = 8                # cirka två månader framåt
-HELGER_PER_KORNING = 3          # en tredjedel varje dygn → varje helg var tredje dag
-MAX_KONTROLLER_PER_KORNING = 2  # fördjupade sökningar per körning
-RESERV_SOKNINGAR = 15           # stanna när så här få sökningar återstår
+ANTAL_HELGER = 13               # cirka tre månader framåt
+NARA_VECKOR = 5                 # helger inom fem veckor räknas som nära
+INTERVALL_NARA_DAGAR = 1        # nära helger söks varje dag (när budgeten räcker)
+INTERVALL_LANGT_DAGAR = 3       # helger längre fram var tredje dag
+MIN_PER_KORNING = 3             # minst så här många sökningar per dygn
+MAX_PER_KORNING = 14            # högst så här många, även om budgeten tillåter mer
+SOKNINGAR_PER_KONTROLL = 2      # en fördjupad kontroll kostar ut + hem
+RESERV_SOKNINGAR = 5            # stanna när så här få sökningar återstår
+STANDARD_FORNYELSEDAG = 30      # SerpApi förnyade kvoten 30 nov 2026
 FYND_GILTIGT_DAGAR = 5          # ett fynd visas så länge det kontrollerats nyligen
 
 STOCKHOLM = ZoneInfo("Europe/Stockholm")
@@ -123,6 +132,38 @@ class Sokare:
             if _tomt_svar(fel):
                 return {}
             raise
+
+
+def _dagar_till_fornyelse(idag, dag):
+    """Dagar kvar till nästa förnyelse av kvoten (minst 1)."""
+    import calendar
+    ar, man = idag.year, idag.month
+    for _ in range(3):
+        sista = calendar.monthrange(ar, man)[1]
+        kandidat = dt.date(ar, man, min(dag, sista))
+        if kandidat > idag:
+            return max(1, (kandidat - idag).days)
+        man += 1
+        if man > 12:
+            ar, man = ar + 1, 1
+    return 30
+
+
+def _dagsbudget(kvar, idag, fornyelsedag):
+    anvandbart = kvar - RESERV_SOKNINGAR
+    if anvandbart <= 0:
+        return 0
+    per_dag = anvandbart // _dagar_till_fornyelse(idag, fornyelsedag)
+    return max(min(MIN_PER_KORNING, anvandbart), min(MAX_PER_KORNING, per_dag))
+
+
+def _prioritet(lordag, idag, senast):
+    """>= 1 betyder att helgen är på tur. Nära helger oftare, aldrig sökta först."""
+    nara = (lordag - idag).days <= NARA_VECKOR * 7
+    intervall = INTERVALL_NARA_DAGAR if nara else INTERVALL_LANGT_DAGAR
+    if not senast:
+        return 1000 - (lordag - idag).days / 100
+    return (time.time() - senast) / (intervall * 86400 - 3600)
 
 
 def _helger(idag):
@@ -261,24 +302,31 @@ def kontrollera(_webblasare=None, test=False):
     idag = dt.datetime.now(STOCKHOLM).date()
 
     kvar = sokare.kvar()
-    helger = _helger(idag)
+    fornyelsedag = int(konfig.get("serpapi_fornyelsedag", STANDARD_FORNYELSEDAG))
+    budget = _dagsbudget(kvar, idag, fornyelsedag)
+    senast = tillstand.setdefault("senast_sokt", {})
+    alla = _helger(idag)
+    for gammal in list(senast):
+        if gammal not in {h.isoformat() for h in alla}:
+            del senast[gammal]
     if test:
-        helger = helger[:1]
+        helger = alla[:1]
+        budget = max(budget, 3)
     else:
-        omgang = tillstand.get("omgang", 0)
-        helger = helger[omgang % 3::3][:HELGER_PER_KORNING]
-        tillstand["omgang"] = omgang + 1
+        pa_tur = [h for h in alla if _prioritet(h, idag, senast.get(h.isoformat())) >= 1]
+        helger = sorted(pa_tur, key=lambda h: _prioritet(h, idag, senast.get(h.isoformat())),
+                        reverse=True)
 
     fynd = {k: v for k, v in tillstand.get("fynd", {}).items()
             if dt.date.fromisoformat(v["lordag"]) >= idag + dt.timedelta(days=2)
             and time.time() - v["kontrollerad"] < FYND_GILTIGT_DAGAR * 86400}
 
-    kontroller = 0
     misslyckade = 0
+    sokta = 0
     for lordag in helger:
-        if kvar - sokare.antal <= RESERV_SOKNINGAR:
-            print(f"Flygfynd: bara {kvar - sokare.antal} sökningar kvar hos SerpApi – pausar.")
+        if sokare.antal >= budget:
             break
+        sokta += 1
         try:
             kandidater = _explore(sokare, lordag, direkt)
         except RuntimeError as fel:
@@ -286,6 +334,7 @@ def kontrollera(_webblasare=None, test=False):
             print(f"Flygfynd: helgen {lordag} gick inte att söka ({fel}) – hoppar över.")
             misslyckade += 1
             continue
+        senast[lordag.isoformat()] = time.time()
         if test:
             print(f"Helgen {lordag}: {len(kandidater)} resmål. Billigast per person:")
             for k in kandidater[:8]:
@@ -293,9 +342,9 @@ def kontrollera(_webblasare=None, test=False):
         for kand in kandidater:
             if kand["pris_pp"] * RESENARER > grans:
                 break  # sorterat på pris – resten är dyrare
-            if kontroller >= MAX_KONTROLLER_PER_KORNING or kvar - sokare.antal <= RESERV_SOKNINGAR + 2:
+            # Fynd går före: en kontroll får överskrida dagsbudgeten, men aldrig reserven.
+            if kvar - sokare.antal - SOKNINGAR_PER_KONTROLL < RESERV_SOKNINGAR:
                 break
-            kontroller += 1
             res = _kontrollera(sokare, lordag, kand, direkt)
             if test:
                 print(f"  Kontroll {kand['stad']}: {res}")
@@ -306,14 +355,23 @@ def kontrollera(_webblasare=None, test=False):
             else:
                 fynd.pop(nyckel_fynd, None)
 
-    if helger and misslyckade == len(helger):
+    if sokta and misslyckade == sokta:
         raise RuntimeError("SerpApi: ingen av helgerna gick att söka – se loggen")
 
     tillstand["fynd"] = fynd
     tillstand["senast_kvar"] = kvar - sokare.antal
     _spara_tillstand(tillstand)
+    print(f"Flygfynd: {sokare.antal} sökningar (budget {budget}), {kvar - sokare.antal} kvar hos SerpApi.")
 
     resultat = []
+    if not test and kvar - sokare.antal <= RESERV_SOKNINGAR:
+        resultat.append({
+            "id": f"kvot-{idag:%Y-%m}",
+            "titel": "✈️ Flygfynd pausar – sökkvoten är slut",
+            "text": (f"Bara {kvar - sokare.antal} sökningar kvar hos SerpApi. Flygfynd söker igen "
+                     f"när kvoten förnyas om {_dagar_till_fornyelse(idag, fornyelsedag)} dagar."),
+            "url": "https://serpapi.com/dashboard",
+        })
     for nyckel_fynd, f in sorted(fynd.items(), key=lambda x: x[1]["total"]):
         lordag = dt.date.fromisoformat(f["lordag"])
         sondag = lordag + dt.timedelta(days=1)

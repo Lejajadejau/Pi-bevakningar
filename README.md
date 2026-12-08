@@ -176,9 +176,9 @@ ligger under gränsen (standard 4 000 kr). Annars hörs ingenting.
 
 Priserna kommer från Google Flights via SerpApi. En sökning per helg ger de billigaste
 resmålen i Europa; de som ser billiga ut kontrolleras sedan med en riktig sökning för fyra
-personer med rätt tider. Varje helg de närmaste cirka två månaderna kollas var tredje dag,
-med högst två fördjupade kontroller per dygn – ungefär 100–140 sökningar i månaden, så att
-gratisnivån (250) räcker även för Fitouflyg. Bevakningen pausar själv om kontot börjar ta slut.
+personer med rätt tider. SerpApi-kvoten på 250 sökningar i månaden används bara av Flygfynd. Bevakningen fördelar kvoten jämnt fram till
+förnyelsen, söker nära helger (inom fem veckor) varje dag och helger upp till tre månader
+fram var tredje dag, så långt budgeten räcker. Tar kvoten slut kommer en notis, en gång per månad.
 
 Inställningar i `config.local.json` (nyckeln ska **aldrig** in i arkivet, det är offentligt):
 
@@ -193,37 +193,6 @@ Inställningar i `config.local.json` (nyckeln ska **aldrig** in i arkivet, det �
 | Testa mot nästa helg (ingen notis) | `./venv/bin/python bevakningar/flygfynd.py --testa` |
 
 Priserna är Googles uppgifter vid sökningen och kan ha ändrats när man bokar.
-
-## Fitouflyg
-
-`bevakningar/fitouflyg.py` bevakar flyg mellan Arlanda/Skavsta och flygplatserna runt
-Fitou: Barcelona, Perpignan, Montpellier och Béziers. Det finns **inget pristak** –
-notis kommer när priset är *relativt sett* lågt: när Google Flights bedömer nivån som
-låg eller under det normala prisspannet, eller när priset ligger minst 15 % under vad
-bevakningen själv brukar se för samma resa.
-
-- **Långhelger och lov** – tur och retur, första till sista lediga dagen. Långhelgerna
-  räknas ut automatiskt (påsk, Kristi himmelfärd med klämdag, 1 maj, nationaldagen,
-  trettondagen). Infaller nationaldagen på en helg söks både fre–sön och lör–mån.
-  Loven och skolavslutningen följer Stockholms stad: en gång i månaden läser Pi:n stadens
-  sida om terminer och lov och låter Claude plocka ut datumen (`claude_nyckel`, kostar
-  under en krona). Nya läsår kommer alltså med av sig själva. `data/lov_stockholm.json`
-  är grunden om hämtningen inte fungerar; saknas ett år helt gäller sportlov v.9 och
-  höstlov v.44. Vanliga
-  helger söks inte. Notis direkt när en långhelg är billig, och igen om priset sjunker.
-- **Sommaren** – dagen efter skolavslutningen till 15 augusti, enkelresor ner och hem
-  var för sig, var tredje dag. Sammanfattning varje söndag med de billigaste dagarna.
-
-Priser per vuxen. SerpApi-kontot delas med Flygfynd: Fitouflyg tar högst 70 sökningar
-i månaden (`"fitou_max_per_manad"` i `config.local.json`) och lämnar alltid minst 40
-kvar på kontot.
-
-| Vad | Kommando |
-|---|---|
-| Visa vilka resor som bevakas (inga sökningar) | `./venv/bin/python bevakningar/fitouflyg.py --plan` |
-| Provsök en långhelg och en sommardag (ingen notis) | `./venv/bin/python bevakningar/fitouflyg.py --testa` |
-| Visa senast sedda priser | `./venv/bin/python bevakningar/fitouflyg.py --lage` |
-| Hämta stadens lovdatum nu och visa dem | `./venv/bin/python bevakningar/fitouflyg.py --lov` |
 
 ## Principer
 
