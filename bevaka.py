@@ -29,6 +29,7 @@ BEVAKNINGAR = ROT / "bevakningar"
 KONFIG = ROT / "config.local.json"
 TILLSTAND = ROT / "state" / "tillstand.json"
 FEL_INTERVALL_S = 24 * 3600  # max ett felmeddelande per bevakning och dygn
+FEL_I_RAD_GRANS = 3  # varna först när så många körningar i rad har misslyckats
 
 
 def logga(text):
@@ -145,15 +146,18 @@ def main():
                 fynd = modul.kontrollera(arg) or []
             except Exception as fel:
                 logga(f"Fel i {namn}:\n{traceback.format_exc()}")
-                if not test and nu - post.get("senast_fel", 0) > FEL_INTERVALL_S:
+                post["fel_i_rad"] = post.get("fel_i_rad", 0) + 1
+                if (not test and post["fel_i_rad"] >= FEL_I_RAD_GRANS
+                        and nu - post.get("senast_fel", 0) > FEL_INTERVALL_S):
                     post["senast_fel"] = nu
                     try:
-                        skicka_notis(konfig, f"⚠️ {namn}", f"Bevakningen fungerar inte just nu: {str(fel)[:300]}", prioritet="low")
+                        skicka_notis(konfig, f"⚠️ {namn}", f"Bevakningen har misslyckats {post['fel_i_rad']} gånger i rad: {str(fel)[:300]}", prioritet="low")
                     except Exception:
                         logga("Kunde inte heller skicka felnotis.")
                 spara_tillstand(tillstand)
                 continue
 
+            post["fel_i_rad"] = 0
             tidigare = set(post.get("sett", []))
             nya = [f for f in fynd if f["id"] not in tidigare]
             post["sett"] = [f["id"] for f in fynd]
