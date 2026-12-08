@@ -229,3 +229,41 @@ kvar på kontot.
 
 Bevakningarna läser bara. De bokar, köper eller fyller aldrig i något, och de
 försöker inte ta sig förbi inloggningar eller robotspärrar.
+
+## Sophämtning
+
+`bevakningar/sophamtning.py` varnar kvällen före varje hämtning som står i kalendern
+(papperskvarnen) som *Sophämtning …* eller *Trädgårdsavfall …*. Kl. 19.00 läser Sonos upp
+t.ex. ”I morgon hämtas glas och metall. Glöm inte att ställa ut kärlet i kväll.” med en
+ElevenLabs-röst, IKEA-lamporna blinkar medan meddelandet läses upp och en ntfy-notis kommer.
+Det som spelades på Sonos, volymen och lampornas av/på-läge återställs efteråt.
+Om Pi:n var avstängd kl. 19 kommer varningen senast kl. 21, annars hoppas den över.
+
+Biblioteken (dirigera, soco, icalendar, recurring-ical-events, zeroconf) installeras
+automatiskt i venv första gången.
+
+Inställningar i `config.local.json`:
+
+```json
+"sophamtning_ical": "Hemlig adress i iCal-format för papperskvarnen@gmail.com (Google Kalender → Inställningar → kalendern → Integrera kalender)",
+"elevenlabs_nyckel": "API-nyckel från elevenlabs.io",
+"elevenlabs_rost": "röstens id i ElevenLabs",
+"sophamtning_klockslag": "19:00",
+"sophamtning_volym": 30,
+"sophamtning_hogtalare": ["Kök"],
+"sophamtning_lampor": ["Taklampa kök"]
+```
+
+De tre sista är valfria – utan högtalare och lampor används alla.
+`dirigera_ip` och `dirigera_token` skrivs in av parkopplingen nedan.
+
+**Enklast:** kör `./venv/bin/python bevakningar/sophamtning.py --installera` – den frågar efter
+adresserna och nycklarna, parkopplar Dirigera, visar lampor, högtalare och kommande hämtningar
+och kan köra ett test.
+
+| Vad | Kommando |
+|---|---|
+| Koppla Pi:n till Dirigera (tryck på knappen under navet när den ber om det) | `./venv/bin/python bevakningar/sophamtning.py --parkoppla` |
+| Visa lampor och Sonos-högtalare | `./venv/bin/python bevakningar/sophamtning.py --lista` |
+| Visa kommande hämtningar och meddelandena | `./venv/bin/python bevakningar/sophamtning.py --visa` |
+| Kör hela varningen nu (test) | `./venv/bin/python bevakningar/sophamtning.py --testa` |
