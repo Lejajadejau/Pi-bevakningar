@@ -20,6 +20,9 @@ Valfritt:
   "sophamtning_hogtalare": ["Kök", "Vardagsrum"]   (standard: alla)
   "sophamtning_lampor": ["Taklampa kök"]          (standard: alla)
   "elevenlabs_modell": "eleven_multilingual_v2"
+  "elevenlabs_reserv_rost": röst som prövas om den vanliga nekas (standard: George, en grundröst
+                            som gratiskontot får använda)
+Om ElevenLabs inte fungerar alls läses meddelandet upp med Piper (svensk röst, körs på Pi:n).
 
 Kommandon:
   ./venv/bin/python bevakningar/sophamtning.py --installera      allt på en gång: frågar efter nycklar, parkopplar och testar
@@ -155,16 +158,16 @@ def meddelande(rubriker):
 
 # ---------- ElevenLabs ----------
 
-def tal_fil(konfig, text):
-    nyckel, rost = konfig.get("elevenlabs_nyckel"), konfig.get("elevenlabs_rost")
-    if not nyckel or not rost:
-        raise RuntimeError("elevenlabs_nyckel eller elevenlabs_rost saknas i config.local.json")
-    modell = konfig.get("elevenlabs_modell", "eleven_multilingual_v2")
+RESERV_ROST = "JBFqnCBsd6RMkjVDRZzb"   # George – ElevenLabs grundröst, tillåten på gratiskontot
+PIPER_MODELL = "sv_SE-nst-medium"
+PIPER_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/sv/sv_SE/nst/medium/"
+
+
+def _elevenlabs(nyckel, rost, modell, text):
     namn = hashlib.sha1(f"{rost}|{modell}|{text}".encode()).hexdigest()[:16] + ".mp3"
     fil = LJUDMAPP / namn
     if fil.exists():
         return fil
-    LJUDMAPP.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(
         f"https://api.elevenlabs.io/v1/text-to-speech/{rost}?output_format=mp3_44100_128",
         data=json.dumps({"text": text, "model_id": modell}).encode(),
@@ -172,8 +175,69 @@ def tal_fil(konfig, text):
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=60) as svar:
-        fil.write_bytes(svar.read())
+        data = svar.read()
+    tmp = fil.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(fil)
     return fil
+
+
+def _piper(text):
+    """Svensk talsyntes direkt på Pi:n – används om ElevenLabs inte går."""
+    import wave
+    try:
+        __import__("piper")
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "piper-tts"], check=True)
+    try:
+        from piper_tts import PiperVoice
+    except ImportError:
+        from piper import PiperVoice
+    modellmapp = ROT / "state" / "piper"
+    modellmapp.mkdir(parents=True, exist_ok=True)
+    for andelse in (".onnx", ".onnx.json"):
+        mal = modellmapp / (PIPER_MODELL + andelse)
+        if not mal.exists():
+            with urllib.request.urlopen(PIPER_URL + PIPER_MODELL + andelse, timeout=120) as svar:
+                tmp = mal.with_suffix(".tmp")
+                tmp.write_bytes(svar.read())
+                tmp.replace(mal)
+    fil = LJUDMAPP / (hashlib.sha1(f"piper|{text}".encode()).hexdigest()[:16] + ".wav")
+    if fil.exists():
+        return fil
+    rost = PiperVoice.load(str(modellmapp / (PIPER_MODELL + ".onnx")))
+    tmp = fil.with_suffix(".tmp")
+    with wave.open(str(tmp), "wb") as wav:
+        if hasattr(rost, "synthesize_wav"):
+            rost.synthesize_wav(text, wav)
+        else:
+            rost.synthesize(text, wav)
+    tmp.replace(fil)
+    return fil
+
+
+def tal_fil(konfig, text, problem=None):
+    """Gör en ljudfil av texten: vald röst, sedan reservrösten, sist Piper."""
+    LJUDMAPP.mkdir(parents=True, exist_ok=True)
+    problem = problem if problem is not None else []
+    nyckel = konfig.get("elevenlabs_nyckel")
+    modell = konfig.get("elevenlabs_modell", "eleven_multilingual_v2")
+    roster = []
+    for rost in (konfig.get("elevenlabs_rost"), konfig.get("elevenlabs_reserv_rost", RESERV_ROST)):
+        if rost and rost not in roster:
+            roster.append(rost)
+    if nyckel:
+        for rost in roster:
+            try:
+                return _elevenlabs(nyckel, rost, modell, text)
+            except Exception as fel:
+                logg(f"ElevenLabs med röst {rost}: {fel}")
+                problem.append(f"ElevenLabs-rösten {rost}: {fel}")
+    try:
+        return _piper(text)
+    except Exception as fel:
+        problem.append(f"Piper: {fel}")
+        raise RuntimeError("ingen talsyntes fungerade") from fel
 
 
 # ---------- Sonos ----------
@@ -263,35 +327,80 @@ def valda_lampor(konfig, hub):
     return lampor
 
 
+ANROP_TIDSGRANS = 5      # sekunder per lampanrop
+BLINK_PAUS = 1.5         # sekunder mellan varje växling
+
+
+def _med_tidsgrans(funktion, *argument):
+    """Kör ett anrop till navet men väntar högst ANROP_TIDSGRANS sekunder."""
+    resultat = {}
+
+    def kor():
+        try:
+            resultat["varde"] = funktion(*argument)
+        except Exception as fel:
+            resultat["fel"] = fel
+
+    t = threading.Thread(target=kor, daemon=True)
+    t.start()
+    t.join(ANROP_TIDSGRANS)
+    if t.is_alive():
+        raise TimeoutError("navet svarade inte")
+    if "fel" in resultat:
+        raise resultat["fel"]
+    return resultat.get("varde")
+
+
 def blinka(konfig, stopp):
-    """Blinkar lamporna tills stopp sätts, och återställer sedan av/på."""
+    """Blinkar lamporna en i taget tills stopp sätts och återställer sedan av/på.
+
+    Returnerar namnen på lampor som inte gick att återställa."""
     hub = dirigera_hub(konfig)
     lampor = valda_lampor(konfig, hub)
     ursprung = {l.id: l.attributes.is_on for l in lampor}
+    namn = {l.id: l.attributes.custom_name or l.id for l in lampor}
 
     def satt(lampa, pa):
         try:
-            lampa.set_light(pa)
+            _med_tidsgrans(lampa.set_light, pa)
         except Exception as fel:
-            logg(f"Lampa {lampa.attributes.custom_name}: {fel}")
-
-    def alla(lage_for):
-        tradar = [threading.Thread(target=satt, args=(l, lage_for(l))) for l in lampor]
-        for t in tradar:
-            t.start()
-        for t in tradar:
-            t.join()
+            logg(f"Lampa {namn[lampa.id]}: {fel}")
 
     try:
         vant = False
         borjan = time.time()
         while not stopp.is_set() and time.time() - borjan < 60:
             vant = not vant
-            alla(lambda l: (not ursprung[l.id]) if vant else ursprung[l.id])
-            stopp.wait(0.9)
+            for l in lampor:
+                satt(l, (not ursprung[l.id]) if vant else ursprung[l.id])
+            stopp.wait(BLINK_PAUS)
     finally:
-        alla(lambda l: ursprung[l.id])
-    return len(lampor)
+        # Återställ och kontrollera – upp till fyra varv
+        kvar = list(lampor)
+        for varv in range(4):
+            time.sleep(1 if varv == 0 else 3)
+            fel_lage = []
+            for l in kvar:
+                try:
+                    aktuell = _med_tidsgrans(hub.get_light_by_id, l.id)
+                    if aktuell.attributes.is_on != ursprung[l.id]:
+                        satt(aktuell, ursprung[l.id])
+                        fel_lage.append(aktuell)
+                except Exception as fel:
+                    logg(f"Kontroll av {namn[l.id]}: {fel}")
+                    fel_lage.append(l)
+            kvar = fel_lage
+            if not kvar:
+                break
+        # sista kontrollen efter sista försöket
+        ej_aterstallda = []
+        for l in kvar:
+            try:
+                if _med_tidsgrans(hub.get_light_by_id, l.id).attributes.is_on != ursprung[l.id]:
+                    ej_aterstallda.append(namn[l.id])
+            except Exception:
+                ej_aterstallda.append(namn[l.id])
+    return ej_aterstallda
 
 
 # ---------- själva varningen ----------
@@ -304,17 +413,26 @@ def varna(konfig, text):
 
     def blinktrad():
         try:
-            blinkresultat["antal"] = blinka(konfig, stopp)
+            ej = blinka(konfig, stopp)
+            if ej:
+                problem.append("lamporna gick inte att återställa: " + ", ".join(ej))
         except Exception as fel:
             problem.append(f"lamporna: {fel}")
 
     trad = threading.Thread(target=blinktrad)
     trad.start()
     try:
-        fil = tal_fil(konfig, text)
+        tal_problem = []
+        try:
+            fil = tal_fil(konfig, text, tal_problem)
+        except Exception:
+            problem.extend(tal_problem)
+            raise
+        if tal_problem:
+            logg("Talsyntes med reserv: " + "; ".join(tal_problem))
         spela_upp(konfig, fil)
     except Exception as fel:
-        problem.append(f"Sonos: {fel}")
+        problem.append(f"uppläsningen: {fel}")
         stopp.wait(8)  # blinka en stund ändå
     finally:
         stopp.set()
