@@ -1,6 +1,6 @@
 """Vinterträdgården, Storhogna Högfjällshotell – lediga middagsbord för 5.
 
-Tisdag–torsdag 5–7 januari 2027, starttid senast 19.30. Sällskapet är 10
+Tisdag–torsdag 5–7 januari 2027, starttid 18.00–19.30. Sällskapet är 10
 personer som ska boka två bord för 5 (två bokningar), så bevakningen söker
 på 5 personer. ResDiary visar bara att minst ett bord är ledigt, inte hur
 många. Läser samma öppna API som restaurangens bokningssida och bokar inget.
@@ -20,7 +20,7 @@ PRIORITET = "high"
 
 DATUM = ["2027-01-05", "2027-01-06", "2027-01-07"]
 ANTAL = 5
-TIDIGAST = "16:00"
+TIDIGAST = "18:00"
 SENAST = "19:30"
 
 # Middagen ("3-rättersmiddag") bokas under detta id. Tider utan det syns i API:et
