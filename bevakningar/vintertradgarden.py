@@ -20,8 +20,12 @@ PRIORITET = "high"
 
 DATUM = ["2027-01-05", "2027-01-06", "2027-01-07"]
 ANTAL = 5
-TIDIGAST = "16:00"  # sållar bort frukosttiderna, som ligger i samma system
+TIDIGAST = "16:00"
 SENAST = "19:30"
+
+# Middagen ("3-rättersmiddag") bokas under detta id. Tider utan det syns i API:et
+# (t.ex. 17.00 och frukosttider) men går inte att välja på bokningssidan.
+MIDDAG_ID = 267329
 
 RESTAURANG = urllib.parse.quote("Vinterträdgården")
 API = f"https://booking.resdiary.com/api/Restaurant/{RESTAURANG}/AvailabilitySearch"
@@ -43,7 +47,9 @@ def hamta(datum):
         data = json.loads(svar.read().decode("utf-8"))
     if "TimeSlots" not in data:
         raise RuntimeError("ResDiary svarade utan tider – sidan kan ha ändrats.")
-    return [t["TimeSlot"][11:16] for t in data["TimeSlots"]]
+    return [t["TimeSlot"][11:16] for t in data["TimeSlots"]
+            if any(p.get("Id") == MIDDAG_ID if isinstance(p, dict) else p == MIDDAG_ID
+                   for p in t.get("AvailablePromotions") or [])]
 
 
 def kontrollera(webblasare):
